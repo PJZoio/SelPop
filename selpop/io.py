@@ -33,9 +33,10 @@ def _read(src, sheet):
     return _read_table(io.BytesIO(data), name, sheet), name, hashlib.sha256(data).hexdigest()
 
 
-def load_sources(cfg: dict, main_src, aux_srcs: list | None = None) -> tuple[pd.DataFrame, list[dict]]:
+def load_sources(cfg: dict, main_src, aux_srcs: list | None = None, pre_src=None) -> tuple[pd.DataFrame, list[dict]]:
     """Lê a base principal e junta os auxiliares por ID. `aux_srcs[i]` corresponde a `dados.auxiliares[i]`;
-    None salta esse auxiliar. Devolve (dados, proveniência)."""
+    None salta esse auxiliar. `pre_src`: ficheiro de creatinina antes da UCI (`dados.creatinina_pre_uci`),
+    guardado em `df.attrs["creatinina_pre_uci"]` para o cálculo KDIGO. Devolve (dados, proveniência)."""
     src = cfg["dados"]
     df, name, h = _read(main_src, src.get("folha", 0))
     prov = [{"ficheiro": name, "folha": str(src.get("folha", 0)), "linhas": len(df), "sha256": h}]
@@ -58,6 +59,21 @@ def load_sources(cfg: dict, main_src, aux_srcs: list | None = None) -> tuple[pd.
         df = df.merge(a, on=id_col, how="left")
         prov.append({"ficheiro": aname, "folha": str(aux.get("folha", 0)), "linhas": len(a), "sha256": ah,
                      "nota": f"junção por {aux['id']} → {id_col}; colunas: {', '.join(aux['colunas'].values())}"})
+    pre = src.get("creatinina_pre_uci")
+    if pre and pre_src is not None:
+        a, aname, ah = _read(pre_src, pre.get("folha", 0))
+        cols = {pre["id"]: "_id", pre["data"]: "_data", pre["valor"]: "_cr"}
+        if pre.get("data_admissao_uci"):
+            cols[pre["data_admissao_uci"]] = "_adm_uci"
+        a = a[list(cols)].rename(columns=cols)
+        a["_data"] = pd.to_datetime(a["_data"], errors="coerce").dt.normalize()
+        a["_cr"] = pd.to_numeric(a["_cr"], errors="coerce")
+        if "_adm_uci" in a:
+            a["_adm_uci"] = pd.to_datetime(a["_adm_uci"], errors="coerce").dt.normalize()
+        a = a.dropna(subset=["_id", "_data", "_cr"])
+        df.attrs["creatinina_pre_uci"] = a
+        prov.append({"ficheiro": aname, "folha": str(pre.get("folha", 0)), "linhas": len(a), "sha256": ah,
+                     "nota": f"creatinina antes da UCI (só para o cálculo KDIGO); ID {pre['id']} → {id_col}"})
     return df, prov
 
 
@@ -66,7 +82,8 @@ def load(cfg: dict, base_dir: Path) -> tuple[pd.DataFrame, list[dict]]:
     src = cfg["dados"]
     main = base_dir / src["ficheiro"]
     aux = [base_dir / a["ficheiro"] for a in (src.get("auxiliares", []) or [])]
-    return load_sources(cfg, main, aux)
+    pre = src.get("creatinina_pre_uci")
+    return load_sources(cfg, main, aux, pre_src=(base_dir / pre["ficheiro"]) if pre else None)
 
 
 def ensure_datetime(df: pd.DataFrame, cols: list[str]) -> pd.DataFrame:

@@ -384,3 +384,27 @@ def test_trace_formulas_match_python(tmp_path):
     for col in F:
         a, b = pd.to_numeric(T[col], errors="coerce"), pd.to_numeric(X[col], errors="coerce")
         assert (((a - b).abs() < 1e-6) | (a.isna() & b.isna())).all(), col
+
+
+def test_pre_icu_creatinine():
+    """Creatinina antes da UCI: revela LRA no dia de entrada (sem referência na UCI) e LRA já antes da UCI."""
+    from selpop.derive import derive
+    days = pd.to_datetime(["2021-01-10", "2021-01-11", "2021-01-12"])
+    base = pd.DataFrame({"id": [1] * 3 + [2] * 3, "data": list(days) * 2, "adm": [days[0]] * 6,
+                         "cr": [1.30, 1.00, 0.95, 2.00, 1.90, 1.85]})
+    pre = pd.DataFrame({"_id": [1, 2, 2], "_data": pd.to_datetime(["2021-01-09", "2021-01-07", "2021-01-08"]),
+                        "_cr": [0.80, 0.90, 1.50]})
+    cfg = {"dados": {"id": "id"}, "colunas": {"data_colheita": "data", "data_admissao": "adm", "creatinina": "cr"},
+           "lra": {"dias_admissao": 2}}
+    d0 = derive(base.copy(), cfg)
+    assert not d0.groupby("id").lra_subida.first().any()            # sem valores pré-UCI não se vê nada
+    b = base.copy()
+    b.attrs["creatinina_pre_uci"] = pre
+    d = derive(b, cfg)
+    P = d.groupby("id").first()
+    assert P.loc[1, "lra_subida"] and not P.loc[1, "lra_antes_uci"]  # 0,80 → 1,30: LRA no dia de entrada
+    assert P.loc[1, "lra_inicio"] == days[0]
+    assert P.loc[2, "lra_antes_uci"] and P.loc[2, "lra_admissao"]     # 0,90 → 1,50 antes da UCI
+    assert P.loc[2, "lra_inicio"] == pd.Timestamp("2021-01-08") and P.loc[2, "lra_inicio_dias_admissao"] == -2
+    L = d.attrs["linhas_pre_uci"]
+    assert len(L) == 3 and L.lra_dia.tolist() == [False, False, True]

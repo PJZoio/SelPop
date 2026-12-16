@@ -103,6 +103,14 @@ python -m selpop.consolidar estudos/prognostico_lra.yaml estudos/diagnostico_lra
 os dados em SPSS e a sintaxe de validação. `selpop.consolidar` junta vários estudos num só Excel, com a lista
 única de amostras a pedir ao biobanco.
 
+### Creatinina antes da UCI
+
+Com `dados.creatinina_pre_uci` (ficheiro com uma linha por análise: ID, data, valor e, opcionalmente, a data de
+entrada na UCI para verificação), os valores entre a admissão hospitalar e a entrada na UCI entram no cálculo
+KDIGO: referência das janelas de 7 dias/48 h, início da LRA e "LRA já antes da UCI" (que passa a contar como LRA
+na admissão). Não são amostras selecionáveis. Na folha Rastreabilidade aparecem como linhas com `Fonte = pré-UCI`,
+para que as fórmulas reproduzam o cálculo.
+
 ### Seleção estratificada
 
 `--estratificar COLUNA` (ou, no YAML, `estratificar: {col: COLUNA}`; ou, na app, *Estratificar por* no passo 3)

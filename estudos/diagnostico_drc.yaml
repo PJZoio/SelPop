@@ -26,6 +26,15 @@ dados:
     - ficheiro: "../dados/ISEL_BMI.xlsx"
       id: "N_ISEL"
       colunas: {BMI: IMC}
+  # Creatinina entre a admissão hospitalar e a entrada na UCI (uma linha por análise). Entra só no cálculo
+  # KDIGO: início da LRA, referência das janelas de 7 dias/48 h e "LRA já antes da UCI". Doentes cuja data de
+  # entrada na UCI difere da base são ignorados (folha Qualidade_dados).
+  creatinina_pre_uci:
+    ficheiro: "../dados/Resultados_Creatinina.xlsx"
+    id: "Paciente"
+    data: "Data_Colheita"
+    valor: "Creatinina"
+    data_admissao_uci: "Dia_Admissão_UCI.1"   # 2.ª coluna com este nome no ficheiro (contém a data)
 
 # Mapeamento das colunas da base para os nomes que a ferramenta usa nas variáveis derivadas
 colunas:

@@ -109,6 +109,7 @@ def derive(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
         if col in df.columns:
             df[alias] = to_num(df[col])
     idc = cfg["dados"]["id"]
+    pre_raw = df.attrs.pop("creatinina_pre_uci", None)
     dt = c.get("data_colheita") if _has(df, c, "data_colheita") else None
     for k in ("data_admissao", "data_alta", "vmi_inicio", "vmi_fim", "ecmo_inicio", "ecmo_fim", "data_colheita"):
         if _has(df, c, k):
@@ -158,7 +159,8 @@ def derive(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
             df["tfge_dia"] = ckdepi2021(crmin, age, fem)
             df["tfge_basal_proxy"] = ckdepi2021(df.cr_min_internamento, age, fem)
         if dt and (cfg.get("lra") or {}).get("calcular", True):
-            df = _lra_block(df, cfg, idc, dt, crmax, crmin)
+            pre = _pre_daily(pre_raw, df, c, idc, dt) if pre_raw is not None else None
+            df = _lra_block(df, cfg, idc, dt, crmax, crmin, pre=pre)
     if _has(df, c, "ureia_max", "ureia_min"):
         urmax, urmin = to_num(df[c["ureia_max"]]), to_num(df[c["ureia_min"]])
         df["ur_unico"] = urmax.notna() & (urmax == urmin)
@@ -166,38 +168,95 @@ def derive(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
     return df.drop(columns="_ordem_original")
 
 
-def _lra_block(df, cfg, idc, dt, crmax, crmin):
+def _pre_daily(pre_raw, df, c, idc, dt):
+    """Creatinina antes da UCI → máximo e mínimo por doente e dia. Só valores de dias anteriores ao primeiro
+    registo do doente na UCI (até 30 dias antes). Se o ficheiro trouxer a data de entrada na UCI e ela não
+    coincidir com a da base, o doente é ignorado (fica registado em `df.attrs['pre_uci_ignorados']`)."""
+    first = df.groupby(idc)[dt].min().dt.normalize()
+    a = pre_raw[pre_raw["_id"].isin(first.index)].copy()
+    ignored = []
+    if "_adm_uci" in a and _has(df, c, "data_admissao"):
+        adm = df.groupby(idc)[c["data_admissao"]].first().dt.normalize()
+        fa = a.groupby("_id")["_adm_uci"].first()
+        bad = fa.index[(fa != adm.reindex(fa.index)).values]
+        ignored = sorted(bad.tolist())
+        a = a[~a["_id"].isin(bad)]
+    f = a["_id"].map(first)
+    a = a[(a["_data"] < f) & (a["_data"] >= f - pd.Timedelta(days=30))]
+    out = a.groupby(["_id", "_data"])["_cr"].agg(hi="max", lo="min").reset_index()
+    out.attrs["ignorados"] = ignored
+    return out
+
+
+def _lra_block(df, cfg, idc, dt, crmax, crmin, pre=None):
     """LRA (critério de creatinina KDIGO) e janelas temporais — requer datas e creatinina diária."""
     crmax, crmin = crmax.values, crmin.values
     df["lra_dia"] = False
     df["lra_estadio_dia"] = 0
     lra_cfg = cfg.get("lra", {}) or {}
     k = lra_cfg.get("janela_estavel_dias", 2)
-    pat = {}
+    pat, pre_rows = {}, []
+    pre_by = {pid: g for pid, g in pre.groupby("_id")} if pre is not None and len(pre) else {}
+    adm_col = (cfg.get("colunas") or {}).get("data_admissao")
     for pid, idx in df.groupby(idc).indices.items():
         g = df.iloc[idx]
         t = g[dt].values
         det = {}
-        crit, stage, adm = _kdigo_patient(t, crmax[idx], crmin[idx], lra_cfg.get("dias_admissao", 2), detail=det)
-        for kk, vv in det.items():
-            df.loc[g.index, f"kdigo_{kk}"] = vv
-        df.loc[g.index, "lra_dia"] = crit
-        df.loc[g.index, "lra_estadio_dia"] = stage
-        onset = t[crit.argmax()] if crit.any() else np.datetime64("NaT")
+        crit_u, stage_u, adm = _kdigo_patient(t, crmax[idx], crmin[idx], lra_cfg.get("dias_admissao", 2), detail=det)
+        p = pre_by.get(pid)
+        npre = 0 if p is None else len(p)
+        if npre:
+            # série completa (antes da UCI + UCI): critério, estádio, janelas e início da LRA; a regra
+            # retrospetiva de "LRA na admissão" continua a usar só os dados da UCI (det_u)
+            tp = p["_data"].values.astype(t.dtype)
+            T = np.concatenate([tp, t])
+            det_all = {}
+            crit, stage, _ = _kdigo_patient(T, np.concatenate([p.hi.values, crmax[idx]]), np.concatenate([p.lo.values, crmin[idx]]),
+                                            0, detail=det_all)
+            for kk in ("adm_nadir_7d_seguintes", "adm_razao"):
+                det_all[kk] = np.concatenate([np.full(npre, np.nan), det[kk]])
+        else:
+            T, crit, stage, det_all = t, crit_u, stage_u, det
+        cu, su = crit[npre:], stage[npre:]
+        for kk, vv in det_all.items():
+            df.loc[g.index, f"kdigo_{kk}"] = vv[npre:]
+        df.loc[g.index, "lra_dia"] = cu
+        df.loc[g.index, "lra_estadio_dia"] = su
+        onset = T[crit.argmax()] if crit.any() else np.datetime64("NaT", "ns")
         has_cr = np.isfinite(crmax[idx])
-        last_cr = t[has_cr][-1] if has_cr.any() else np.datetime64("NaT")
-        quiet = np.array([not crit[(t >= t[i] - D(k)) & (t <= t[i] + D(k))].any() for i in range(len(t))])
-        df.loc[g.index, "sem_lra_janela"] = quiet
+        last_cr = t[has_cr][-1] if has_cr.any() else np.datetime64("NaT", "ns")
+        quiet = np.array([not crit[(T >= T[i] - D(k)) & (T <= T[i] + D(k))].any() for i in range(len(T))])
+        df.loc[g.index, "sem_lra_janela"] = quiet[npre:]
         df.loc[g.index, "dias_obs_apos"] = (last_cr - t) / D(1) if not pd.isna(last_cr) else np.nan
         df.loc[g.index, "dias_ate_lra"] = (onset - t) / D(1) if not pd.isna(onset) else np.nan
-        first = g.index[crit.argmax()] if crit.any() else None
-        pat[pid] = {"lra_subida": bool(crit.any()), "lra_admissao": bool(adm), "lra_inicio": onset,
-                    "lra_estadio_max": int(stage.max()) if len(stage) else 0,
-                    "lra_inicio_dias_admissao": float(df.loc[first, "dias_desde_admissao"]) if first is not None and "dias_desde_admissao" in df else np.nan}
+        pre_onset = bool(crit[:npre].any())
+        adm0 = g[adm_col].iloc[0] if adm_col and adm_col in g else pd.NaT
+        if not crit.any():
+            ini_adm = np.nan
+        elif crit.argmax() >= npre and "dias_desde_admissao" in df:
+            ini_adm = float(df.loc[g.index[crit.argmax() - npre], "dias_desde_admissao"])
+        else:
+            ini_adm = float((pd.Timestamp(onset) - pd.Timestamp(adm0)).days) if not pd.isna(adm0) else np.nan
+        pat[pid] = {"lra_subida": bool(cu.any()), "lra_admissao": bool(adm) or pre_onset, "lra_inicio": onset,
+                    "lra_estadio_max": int(su.max()) if len(su) else 0, "lra_inicio_dias_admissao": ini_adm}
+        if pre is not None:
+            pat[pid].update(lra_antes_uci=pre_onset, lra_admissao_retrospetiva=bool(adm), n_dias_cr_pre_uci=npre)
+        if npre:
+            r = pd.DataFrame({idc: pid, dt: p["_data"].values, "cr_max_dia": p.hi.values, "cr_min_dia": p.lo.values,
+                              "lra_dia": crit[:npre], "lra_estadio_dia": stage[:npre], "sem_lra_janela": quiet[:npre],
+                              "dias_ate_lra": (onset - p["_data"].values) / D(1) if not pd.isna(onset) else np.nan,
+                              "dias_obs_apos": (last_cr - p["_data"].values) / D(1) if not pd.isna(last_cr) else np.nan})
+            for kk, vv in det_all.items():
+                r[f"kdigo_{kk}"] = vv[:npre]
+            pre_rows.append(r)
     df["sem_lra_janela"] = df["sem_lra_janela"].astype(bool)
     P = pd.DataFrame.from_dict(pat, orient="index")
     P["lra_qualquer"] = P.lra_subida | P.lra_admissao
-    return df.join(P, on=idc).copy()
+    out = df.join(P, on=idc).copy()
+    if pre is not None:
+        out.attrs["linhas_pre_uci"] = pd.concat(pre_rows, ignore_index=True) if pre_rows else None
+        out.attrs["pre_uci_ignorados"] = pre.attrs.get("ignorados", [])
+    return out
 
 
 def quality_checks(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:

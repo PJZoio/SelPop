@@ -71,9 +71,19 @@ def prep_key_of(cfg: dict) -> str:
 
 def prepare(cfg: dict, raw: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Variáveis derivadas + expressões + controlo de qualidade. Depende só de `colunas`, `lra` e `derivados`."""
+    raw = raw.copy()
+    raw.attrs = dict(raw.attrs)
     df = derive(raw, cfg)
+    extra = {k: df.attrs.pop(k) for k in ("linhas_pre_uci", "pre_uci_ignorados") if k in df.attrs}
+    df.attrs = {}
     df = add_expressions(df, cfg.get("derivados"))
-    return df, quality_checks(df, cfg)
+    qc = quality_checks(df, cfg)
+    if extra:   # creatinina antes da UCI: linhas usadas no KDIGO (para a folha de rastreabilidade) e doentes ignorados
+        ign = extra.get("pre_uci_ignorados") or []
+        qc = pd.concat([qc, pd.DataFrame([{"Verificação": "Creatinina pré-UCI ignorada (data de entrada na UCI diferente da base)",
+                                           "N.º doentes": len(ign), "IDs (até 40)": ", ".join(map(str, ign[:40]))}])], ignore_index=True)
+        qc.attrs = extra
+    return df, qc
 
 
 def select(cfg: dict, df: pd.DataFrame, qc: pd.DataFrame, prov: list[dict], log=print) -> dict:

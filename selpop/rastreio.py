@@ -3,6 +3,7 @@ cálculos e filtros (KDIGO passo a passo, janelas temporais) e, por estudo, o de
 o primeiro critério em que falhou, ou o papel que teve na seleção."""
 from __future__ import annotations
 
+import numpy as np
 import pandas as pd
 
 from .cohort import _criteria, q
@@ -23,10 +24,14 @@ DERIVADAS = [
     ("lra_estadio_dia", "Estádio KDIGO neste dia (1: ≥1,5×; 2: ≥2×; 3: ≥3× ou ≥4,0 mg/dL)"),
     ("kdigo_adm_nadir_7d_seguintes", "LRA na admissão: nadir da creatinina neste dia e nos 7 seguintes (só nos primeiros dias)"),
     ("kdigo_adm_razao", "LRA na admissão: creatinina máxima do dia ÷ nadir dos 7 dias seguintes (critério se ≥ 1,5)"),
-    ("lra_subida", "Doente: algum dia com critério KDIGO de subida no internamento"),
-    ("lra_admissao", "Doente: LRA já presente na admissão (kdigo_adm_razao ≥ 1,5 num dos primeiros dias)"),
+    ("lra_subida", "Doente: algum dia de UCI com critério KDIGO de subida"),
+    ("lra_admissao", "Doente: LRA já presente na admissão (regra retrospetiva: kdigo_adm_razao ≥ 1,5 num dos primeiros dias; "
+                     "ou, com creatinina pré-UCI, critério KDIGO cumprido antes da entrada na UCI)"),
+    ("lra_antes_uci", "Doente: critério KDIGO cumprido num dia antes da entrada na UCI (linhas com Fonte = pré-UCI)"),
+    ("lra_admissao_retrospetiva", "Doente: LRA na admissão só pela regra retrospetiva (kdigo_adm_razao ≥ 1,5)"),
+    ("n_dias_cr_pre_uci", "Doente: n.º de dias com creatinina antes da UCI usados no cálculo (até 30 dias antes)"),
     ("lra_qualquer", "Doente: lra_subida ou lra_admissao"),
-    ("lra_inicio", "Doente: data do primeiro dia com critério KDIGO (início da LRA)"),
+    ("lra_inicio", "Doente: data do primeiro dia com critério KDIGO (início da LRA; pode ser antes da UCI)"),
     ("lra_inicio_dias_admissao", "Doente: dia de internamento em que a LRA começou"),
     ("lra_estadio_max", "Doente: estádio KDIGO máximo"),
     ("dias_ate_lra", "Dias deste dia até ao início da LRA (positivo = antes; 0 = dia do início; negativo = depois)"),
@@ -86,10 +91,65 @@ def trace_frame(Rs: list[dict], labels: list[str]) -> tuple[pd.DataFrame, pd.Dat
             T[col] = _status(R, base, g).reindex(T.index).fillna("")
             dic.append((col, f"Destino da linha no estudo {R['cfg']['estudo'].get('nome', lab)} — grupo {R['names'][0 if g == 'casos' else 1]}: "
                              "primeiro critério que falhou, ou papel na seleção"))
+    L = (R0.get("qc").attrs.get("linhas_pre_uci") if R0.get("qc") is not None else None)
+    if L is not None and len(L):
+        T.insert(1, "Fonte", "UCI")
+        dic.insert(1, ("Fonte", "UCI = linha da base (dia de internamento na UCI); pré-UCI = creatinina entre a admissão hospitalar e a "
+                                "entrada na UCI, usada só no cálculo KDIGO (nunca é amostra selecionável)"))
+        T = pd.concat([T, _pre_rows(L, df, T.columns, c, idc, labels)])
+        T = T.sort_values([idc, c["data_colheita"], "Fonte"], ascending=[True, True, False], kind="stable")
     for col in T.columns:
-        if T[col].dtype == bool:
-            T[col] = T[col].map({True: "Sim", False: "Não"})
+        vals = T[col].dropna()
+        if len(vals) and vals.map(lambda v: isinstance(v, (bool, np.bool_))).all():
+            T[col] = T[col].map(lambda v: "Sim" if v is True or v is np.True_ else ("Não" if v is False or v is np.False_ else v))
     return T, pd.DataFrame(dic, columns=["Coluna", "Significado"])
+
+
+def _pre_rows(L, df, cols, c, idc, labels) -> pd.DataFrame:
+    """Linhas pré-UCI com os mesmos campos da folha: valores do cálculo KDIGO; colunas constantes por doente
+    copiadas do doente; colunas diárias vazias."""
+    from .derive import ckdepi2021, in_period, to_num
+    dt = c["data_colheita"]
+    const = [col for col in cols if col in df.columns and (df.groupby(idc)[col].nunique(dropna=False) <= 1).all()]
+    # colunas de nível de doente (admissão, idade, sexo, VMI/ECMO, comorbilidades): copiadas da 1.ª linha do doente,
+    # como no cálculo em Python, mesmo que variem entre linhas (p. ex. readmissões)
+    const += [c[k] for k in ("data_admissao", "idade", "sexo", "vmi", "vmi_inicio", "vmi_fim", "ecmo", "ecmo_inicio", "ecmo_fim")
+              if c.get(k) in df.columns and c[k] in cols and c[k] not in const]
+    const += [x for x in ("DRC", "TRANSPLANTADO", "COVID") if x in df.columns and x in cols and x not in const]
+    first = df.drop_duplicates(idc).set_index(idc)[[x for x in const if x != idc]]
+    P = pd.DataFrame(index=range(len(L)), columns=[col for col in cols])
+    P[idc] = L[idc].values
+    for col in const:
+        if col != idc:
+            P[col] = L[idc].map(first[col]).values
+    P[dt] = pd.to_datetime(L[dt]).values
+    for col in L.columns:
+        if col in P.columns and col not in (idc, dt):
+            P[col] = L[col].values
+    if c.get("creatinina_max") in P:
+        P[c["creatinina_max"]] = L["cr_max_dia"].values
+    if c.get("creatinina_min") in P:
+        P[c["creatinina_min"]] = L["cr_min_dia"].values
+    if c.get("n_amostra") in P:
+        P[c["n_amostra"]] = np.nan
+    if "amostra" in P:
+        P["amostra"] = False
+    P["Fonte"] = "pré-UCI"
+    d = pd.to_datetime(P[dt])
+    if "dias_desde_admissao" in P and c.get("data_admissao") in P:
+        P["dias_desde_admissao"] = (d - pd.to_datetime(P[c["data_admissao"]])).dt.days
+    for flag, a0, a1, out in (("vmi", "vmi_inicio", "vmi_fim", "em_vmi_dia"), ("ecmo", "ecmo_inicio", "ecmo_fim", "em_ecmo_dia")):
+        if out in P and c.get(a0) in P and c.get(a1) in P:
+            P[out] = np.asarray(in_period(d, pd.to_datetime(P[c[a0]]), pd.to_datetime(P[c[a1]]), P[c[flag]] if c.get(flag) in P else None))
+    if "tfge_dia" in P and c.get("idade") in P and c.get("sexo") in P:
+        P["tfge_dia"] = ckdepi2021(to_num(P["cr_min_dia"]), to_num(P[c["idade"]]), P[c["sexo"]] == c.get("sexo_feminino", 1))
+    for lab in labels:
+        for nome in ("casos", "controlos"):
+            col = f"{lab} {nome}".strip()
+            if col in P:
+                P[col] = "linha pré-UCI (só para o cálculo KDIGO)"
+    P.index = range(int(df.index.max()) + 1, int(df.index.max()) + 1 + len(P))
+    return P
 
 
 def _formulas(cfg: dict, cols: list[str], n: int) -> dict:
@@ -136,6 +196,8 @@ def _formulas(cfg: dict, cols: list[str], n: int) -> dict:
         if need(raw) and name[raw] != out:
             F[out] = f'=IF(ISNUMBER({C(raw)}),{C(raw)},"")'
     HI, LO = "cr_max_dia", "cr_min_dia"
+    PRE = bool(L("Fonte"))                       # há linhas de creatinina pré-UCI na folha
+    U = f',{RG("Fonte")},"UCI"' if PRE else ""     # critério extra: só linhas da UCI
     if need(ID, DT, HI, LO):
         def win_min(lo_expr, hi_expr):
             crit = f'{same()},{RG(DT)},">="&({lo_expr}-{EPS}),{RG(DT)},"<="&({hi_expr}+{EPS})'
@@ -147,25 +209,36 @@ def _formulas(cfg: dict, cols: list[str], n: int) -> dict:
         r7, d2 = C("kdigo_razao_7d"), C("kdigo_subida_48h")
         F["lra_dia"] = (f'=IF(AND({C(HI)}<>"",OR(AND({r7}<>"",N({r7})>=1.5),AND({d2}<>"",N({d2})>=0.3))),"Sim","Não")')
         F["lra_estadio_dia"] = f'=IF({C("lra_dia")}="Não",0,IF(OR(N({r7})>=3,{C(HI)}>=4),3,IF(N({r7})>=2,2,1)))'
-        F["kdigo_adm_nadir_7d_seguintes"] = (f'=IF(OR({C(HI)}="",{C(DT)}=""),"",IF({C(DT)}>MINIFS({RG(DT)},{same()})+{dadm - 1},"",'
+        notu = f',{C("Fonte")}<>"UCI"' if PRE else ""
+        F["kdigo_adm_nadir_7d_seguintes"] = (f'=IF(OR({C(HI)}="",{C(DT)}=""{notu}),"",IF({C(DT)}>MINIFS({RG(DT)},{same()}{U})+{dadm - 1},"",'
                                              f'{win_min(C(DT), f"{C(DT)}+7")}))')
         F["kdigo_adm_razao"] = (f'=IF(N({C("kdigo_adm_nadir_7d_seguintes")})=0,"",'
                                 f'ROUND({C(HI)}/{C("kdigo_adm_nadir_7d_seguintes")},6))')
-        F["lra_subida"] = f'=IF(COUNTIFS({same()},{RG("lra_dia")},"Sim")>0,"Sim","Não")'
-        F["lra_admissao"] = f'=IF(COUNTIFS({same()},{RG("kdigo_adm_razao")},">=1.5")>0,"Sim","Não")'
+        F["lra_subida"] = f'=IF(COUNTIFS({same()},{RG("lra_dia")},"Sim"{U})>0,"Sim","Não")'
+        retro = f'COUNTIFS({same()},{RG("kdigo_adm_razao")},">=1.5")>0'
+        if PRE:
+            antes = f'COUNTIFS({same()},{RG("lra_dia")},"Sim",{RG("Fonte")},"pré-UCI")>0'
+            F["lra_antes_uci"] = f'=IF({antes},"Sim","Não")'
+            F["lra_admissao_retrospetiva"] = f'=IF({retro},"Sim","Não")'
+            F["n_dias_cr_pre_uci"] = f'=COUNTIFS({same()},{RG("Fonte")},"pré-UCI")'
+            F["lra_admissao"] = f'=IF(OR({retro},{antes}),"Sim","Não")'
+        else:
+            F["lra_admissao"] = f'=IF({retro},"Sim","Não")'
         F["lra_qualquer"] = f'=IF(OR({C("lra_subida")}="Sim",{C("lra_admissao")}="Sim"),"Sim","Não")'
-        F["lra_inicio"] = f'=IF({C("lra_subida")}="Não","",MINIFS({RG(DT)},{same()},{RG("lra_dia")},"Sim"))'
+        F["lra_inicio"] = f'=IF(COUNTIFS({same()},{RG("lra_dia")},"Sim")=0,"",MINIFS({RG(DT)},{same()},{RG("lra_dia")},"Sim"))'
         if L("dias_desde_admissao"):
             F["lra_inicio_dias_admissao"] = (f'=IF({C("lra_inicio")}="","",MINIFS({RG("dias_desde_admissao")},{same()},'
                                              f'{RG(DT)},{C("lra_inicio")},{RG("lra_dia")},"Sim"))')
-        F["lra_estadio_max"] = f'=MAXIFS({RG("lra_estadio_dia")},{same()})'
+        F["lra_estadio_max"] = f'=MAXIFS({RG("lra_estadio_dia")},{same()}{U})'
         F["dias_ate_lra"] = f'=IF(OR({C("lra_inicio")}="",{C(DT)}=""),"",{C("lra_inicio")}-{C(DT)})'
         F["sem_lra_janela"] = (f'=IF({C(DT)}="","Sim",IF(COUNTIFS({same()},{RG(DT)},">="&({C(DT)}-{k}-{EPS}),{RG(DT)},"<="&({C(DT)}+{k}+{EPS}),'
                                f'{RG("lra_dia")},"Sim")=0,"Sim","Não"))')
-        F["dias_obs_apos"] = (f'=IF(OR({C(DT)}="",COUNTIFS({same()},{RG(HI)},">=0")=0),"",'
-                              f'MAXIFS({RG(DT)},{same()},{RG(HI)},">=0")-{C(DT)})')
+        F["dias_obs_apos"] = (f'=IF(OR({C(DT)}="",COUNTIFS({same()},{RG(HI)},">=0"{U})=0),"",'
+                              f'MAXIFS({RG(DT)},{same()},{RG(HI)},">=0"{U})-{C(DT)})')
     if need(ID, LO):
-        F["cr_min_internamento"] = f'=IF(COUNTIFS({same()},{RG(LO)},">=0")=0,"",MINIFS({RG(LO)},{same()}))'
+        PRE_ = bool(L("Fonte"))
+        U_ = f',{RG("Fonte")},"UCI"' if PRE_ else ""
+        F["cr_min_internamento"] = f'=IF(COUNTIFS({same()},{RG(LO)},">=0"{U_})=0,"",MINIFS({RG(LO)},{same()}{U_}))'
     if need("idade", "sexo", LO):
         def ckd(scr):
             f = f"({C('sexo')}={fem})"
